@@ -443,14 +443,16 @@ class Scheduler:
 
     def _try_admit(self):
         """continuous batching 的入口: 谁完成就补谁, running里的序列丝毫不受打扰
-        不变量: waiting里永远是裸序列(num_cached=0, 无页表, tokens==prompt),
+        不变量: waiting里永远是裸序列(num_cached=0, 无页表, tokens全部待处理),
         所以need按整条prompt预留; 跑过推理的序列住在running里, 由schedule()的
         ensure_pages增量补页, 永远不会回到这里(抢占入队前也必须先清状态, 见§9第4条)"""
+        avail = self.cache.num_free()                  # 关键: 累计扣减, 不能每次都在 num_free() 上比较
         while self.waiting and len(self.running) < self.max_seqs:
             seq = self.waiting[0]
             need = (len(seq.tokens) + self.cache.bs - 1) // self.cache.bs
-            if need > self.cache.num_free():
-                break                                  # v1: 块不够就不放行(预留整条prompt)
+            if need > avail:
+                break                                  # 块不够就不放行(预留整条prompt)
+            avail -= need                              # ← 把刚答应出去的块从可用量里扣掉
             seq = self.waiting.popleft()
             self.cache.add_seq(seq.seq_id)
             self.running.append(seq)
@@ -472,6 +474,9 @@ class Scheduler:
     def resume(self, seq):
         """会话第二轮直接回running: 页表还在, 不走_try_admit那条裸序列通道"""
         assert seq.seq_id in self.cache.tables
+        seq.finished = False        # ← 必须重置! 上一轮EOS时置的finished还在, 不重置的话
+                                    #  本轮step一次后 drop_finished 立刻把它踢出running,
+                                    #  run_until_done随即结束 → 第二轮只吐1个token
         self.running.append(seq)
 ```
 
@@ -573,6 +578,35 @@ class MiniVLLM:
 - 生成中途 `eng.sched.add(新seq)`，其余序列的输出和对拍结果依然全等；
 - 结束后 `cache.num_free() == num_blocks`（无泄漏）。
 
+### 6.4 三种驱动方式：为什么 Session 只能跑 batch-of-1
+
+引擎真正的原语是 **`scheduler.add(seq)`（非阻塞提交）+ `step()`（推进一步）**。`generate` / `run_until_done` / `Session.chat` 都是**外壳**。区别全在"谁拥有 step 循环"：
+
+```python
+# ① 静态多batch(离线): 一次提交B条, 一起admit一起decode —— generate([...]) 已经是这个
+eng.generate(["你好", "介绍一下长城。", "1+1=?"])          # 第一个step的flat批: t=[1,3,4]
+
+# ② continuous batching(在线): 自己拥有step循环, 想什么时候塞就什么时候塞
+eng.scheduler.add(seq_a); eng.scheduler.add(seq_b)
+while eng.scheduler.running or eng.scheduler.waiting:
+    if <某条件>: eng.scheduler.add(新的seq)              # 中途注入: 新序列的prefill和别人的decode同批走
+    eng.step()
+```
+
+**`run_until_done()` 是"提交后跑到一滴不剩"的阻塞式排空**——它是给单条交互用的，代价是调用方在返回前无法再提交任何东西。`Session.chat` 里就是这一句，所以经 Session 走永远只有 batch-of-1。这不是架构限制：把 `run_until_done` 换成"提交 + 循环 `step()` 直到**本条**完成"，就能让多条序列同时在飞。
+
+**Session 和 continuous batching 的冲突点**：Session 把"一次对话"和"一个阻塞的跑完循环"绑在了一起。要同时服务多个会话（真正的 chat server），得把循环从 Session 里拿出来：
+
+- **改成 generator/async**：`chat()` 不再自己跑完，而是 `add_request(delta)` 之后 **yield 每个 token**；一个统一的 driver 循环里反复 `step()`，把每步产出的 token 路由回对应的 Session。这样 8 个会话的序列在同一批里推进，谁也不用等谁。
+- **实际 vLLM 就是这个形状**：`AsyncLLMEngine.add_request()`（非阻塞）+ 后台引擎循环持续 `step()` + 每个 request 一个 output streamer。你的 `keep_cache` 会话序列恰好能直接挂在这套上——每轮 `resume()` 回 running。
+
+**验证 continuous batching 该看什么**（我实测过的现象）：
+- 注入那一步的 flat 批里**同时有 t=1（decode）和 t>1（prefill）**——这是 continuous batching 的定义性特征；
+- 老序列的 `num_cached` 只增不减、从不回 0（没被重跑）；
+- 三条混批 47 步 vs 三条顺序 123 步（约 2.6×）；
+- 结束后 `cache.num_free() == num_blocks`。
+- 注意：想看到"短序列先完成、腾出页给新序列"，得让序列真的**命中 EOS**（纯 greedy 的 0.5B 常一路复读到 max_new_tokens 不吐 EOS），或给每条序列配独立的 token 预算。当前 `max_new_tokens` 是全局的，加个 per-sequence 上限就能清楚观察"完成即释放、等待者补位"。
+
 ---
 
 ## 7. M5：多轮对话 Session
@@ -596,8 +630,13 @@ class Session:
     def chat(self, user_text) -> str:
         if self.seq is None:                      # 第一轮: 整条prompt走正常admission
             msgs = self.msgs + [{"role": "user", "content": user_text}]
+            # 注意: transformers 5.x 下 tokenize=True 默认返回 BatchEncoding(dict样式),
+            # list(ids) 取到的是键名['input_ids','attention_mask']而非token, 会一路
+            # 传到 meta.py 的 torch.tensor 报 "too many dimensions 'str'"。
+            # 用 return_dict=False 拿纯list[int], 或显式取 ["input_ids"]
             ids = self.engine.tok.apply_chat_template(msgs, tokenize=True,
-                                                      add_generation_prompt=True)
+                                                      add_generation_prompt=True,
+                                                      return_dict=False)
             self.seq = Sequence(tokens=list(ids), keep_cache=True)
             self.engine.sched.add(self.seq)
         else:                                     # 第二轮起: 页表还留着, 只prefill增量
@@ -619,6 +658,7 @@ class Session:
 ```
 
 两个必须知道的细节：
+- **`resume()` 里必须 `seq.finished = False`**（第二轮只吐 1 个 token 的元凶）：上一轮结束时 `finished` 被置成 True，且它不在 `tokens`/`num_cached` 这些会被自然复位的账本里。`resume` 不重置的话，本轮第一个 `step()` 跑完，`drop_finished()` 发现 `finished` 仍是 True，立刻把序列踢出 running，`run_until_done` 随即结束——于是第二轮恰好只产出 1 个 token（prefill 那一步采出的那个）。凡是"把完成过的序列重新放回 running"的入口（resume、抢占回队等），都要顺手清掉 `finished`。
 - **EOS 不 append 进 tokens**（M4 里就是这么写的）：这样第二轮的增量字符串以 `<|im_end|>\n` 开头，和模板重渲染的结果严格一致，不需要 retokenize 整段历史（重渲染会有 BPE 边界漂移风险）。这里为了简洁直接手拼 Qwen 模板串；通用做法是渲染前后模板做 diff。
 - **空闲会话占着块**：会话多了会挤占新请求。进阶方案是 LRU 释放+重 prefill，vLLM 的正经解法是 prefix cache + 写时复制（见 §9）。
 - **回合结束 ≠ 序列销毁**（M5 最容易写错的地方）：会话序列 EOS 后由 `drop_finished` 移出 running 但**页表保留**（`keep_cache=True`），第二轮必须走 `sched.resume()` 直接回 running。绝不能走 `add()`——`_try_admit` 面前必须是裸序列（num_cached=0、无页表），带状态的序列走那条通道会新建空页表，旧上下文直接丢失，第二轮 attention 读到的是回收块里的垃圾：不崩，只是胡说。
@@ -644,11 +684,65 @@ class Session:
 ## 9. 进阶路线（跑通 M5 之后再做，按性价比排序）
 
 1. **decode fast-path**：Tq==1 的序列合一次 SDPA（§5.3），改动小、decode 吞吐立涨。
+   把 attention 那次调用按 `T_new==1` 重新分组——decode 序列拼成一批一次算完，prefill 序列仍走逐序列循环，其余代码一行不改：
+
+   ```python
+   t_new  = meta.cu_seqlens[1:] - meta.cu_seqlens[:-1]     # [B] 各序列本步新token数
+   is_dec = (t_new == 1)                                    # [B] bool
+   attn_out = torch.empty_like(x)
+
+   # ---- fast path: 所有decode序列合成一次SDPA ----
+   if is_dec.any():                                         # 注意: B>1时不能用 if is_dec:
+       q_rows = meta.cu_seqlens[:-1][is_dec]                # [B_d] 每条decode序列唯一那行q的flat索引
+       q_dec  = q[q_rows].unsqueeze(2)                      # [B_d, nq, 1, dh]
+       K_d, V_d = K[is_dec], V[is_dec]                      # [B_d, nq, max_L, dh] (read已返回批量)
+       m_d    = meta.key_mask[is_dec][:, None, None]        # [B_d,1,1,max_L] 只要存在性mask
+       o = F.scaled_dot_product_attention(q_dec, K_d, V_d, attn_mask=m_d)
+       attn_out[q_rows] = o[:, :, 0].reshape(-1, num_qhead*head_dim) @ self_att.o_proj.weight.T
+
+   # ---- slow path: prefill序列(T_new>1)保持原循环 ----
+   for b in (~is_dec).nonzero().flatten().tolist():
+       ...原来的逐序列代码...
+   ```
+
+   两个照着这篇写一定会踩的坑：
+   - **`q_dec` 用 `unsqueeze(2)`，别抄 slow path 的 `transpose(0,1)[:, :, None]`**。slow path 里 `q[t0:t1]` 是 `[T_b, nq, dh]`（dim0 是长度），要 `transpose(0,1)` 换成 `[nq, T_b, dh]` 再补 batch 维；而 fast path 里 `q[q_rows]` 已经是 `[B_d, nq, dh]`（dim0 就是 batch），只需在第 2 位插一个长度 1 的轴 → `unsqueeze(2)`。抄错会得到 `[nq, B_d, 1, dh]`，SDPA 广播出 `[nq, nq, 1, dh]`，写回时 value `[nq, 896]` 对不上目标 `[B_d, 896]`，报 `shape mismatch ... cannot be broadcast`。
+   - **哨兵用 `is_dec.any()`，不能写 `if is_dec:`**。B=1 时 `is_dec` 是单元素张量，`if` 侥幸能过；B>1 时多元素张量进布尔上下文直接 `RuntimeError: Boolean value of Tensor with more than one value is ambiguous`——而这恰恰是 fast-path 最该发挥的 B 大了之后。
 2. **换 flash-attn paged kernel**：`flash_attn_with_kvcache(q, k_cache, v_cache, page_table=tables, cache_seqlens=total, ...)` 原生接受页表，直接替掉 gather+SDPA；`flash_attn_varlen_func` 则吃 `cu_seqlens`——你的 flat 布局和页表就是按这两个接口设计的，属于 drop-in 升级。
-3. **chunked prefill**：长 prompt 切成 ≤`max_batched_tokens` 的片分多步 prefill，避免一条 4K 的 prompt 卡住整个 step 的尾延迟。实现：Scheduler 给序列加个 `chunk_limit`，meta 里 `num_pending` 被 min 上限，其余一律不动。
-4. **抢占 + watermark**：`num_free` 低于水位线时，把 running 中最新的序列踢回 waiting（`num_cached=0`，块全还池），轮到它时整体重 prefill。先做"重算式抢占"就够，写时复制式换出可以先不做。注意踢回前必须**清状态**——这保住了"waiting 里永远是裸序列"的不变量，`_try_admit` 的整条预留检查才继续成立。
-5. **prefix cache + 写时复制**：多会话共享同一 system prompt / 常见前缀的物理块（块加引用计数，写时才复制）。这是 vLLM "automatic prefix caching" 的核心，也顺带解决空闲会话占块的问题。
-6. **采样进阶**：per-sequence 采样参数、presence penalty、logprobs 返回。
+   **安装现实**（pip install flash-attn 报 `CUDA_HOME is not set` 时看这里）：flash-attn 在新 Python/torch/CUDA 组合下多半没有现成 wheel，pip 会退回源码编译；**运行 torch 只需要驱动（wheel 自带 CUDA runtime），编译扩展必须另装 CUDA toolkit（nvcc + 头文件），并 `export CUDA_HOME=/usr/local/cuda-xx`**。而且 Python 版本、torch/CUDA 版本、GPU 架构三者都要和官方轮子对上（如 py3.12 × cu128 × sm120 Blackwell）。好消息：SDPA 本身就内置 FlashAttention 后端（`attn_mask=None` 时走 flash kernel；decode 的 q_len=1 恰好没有因果约束，单序列时可直接去掉 mask），小项目先用 SDPA + `enable_gqa=True` 就够了。
+3. **chunked prefill**：长 prompt 切成 ≤ 每步 token 预算的片，分多步 prefill，避免一条 4K 的 prompt 卡住整个 step 的尾延迟（prefill 期间其他序列的 decode 照常和它同批推进）。**注意：只改 meta 是不够的——engine.step 必须一起改**，否则会静默跳过 prompt 中段。三处：
+   - **meta**：`new_token = min(chunk, s.num_pending)`，并且 `flat_tokens`/`pos`/`total` 全部只覆盖 `[num_cached, num_cached+new_token)` 这一段。把 `new_token` 放进 StepMeta 让 engine 能读到。（易错：切片别写成 `num_cached+chunk+1`，会和 `pos` 长度差 1，报 `tensor a (16) must match tensor b (17)`。）
+   - **engine.step 的账本**：`s.num_cached += int(meta.new_token[b])`，**绝不能写 `s.num_cached = len(s.tokens)`**——那会一步跳过整个 prompt，剩下的 token 永远不写进 cache、也不参与 attention，模型拿着残缺上下文回答且不报错。
+   - **engine.step 的采样**：只有"本片是最后一片"（`s.num_cached == len(s.tokens)`）才 `sample`/`append`/判 `finished`；中间片的 `last_idx` 落在 prompt 中段，采出来的是无意义的 token，append 进去会污染序列。中间片直接 `continue`。
+
+   ```python
+   for b, s in enumerate(seqs):
+       s.num_cached += int(meta.new_token[b])
+       if s.num_cached < len(s.tokens):      # 中间片: 不采样、不append、不判完成
+           continue
+       t = int(self.sample(logits[meta.last_idx[b:b+1]])[0])
+       if t in self.eos_ids or len(s.output_ids) >= self.cfg.max_new_tokens:
+           s.finished = True
+       else:
+           s.tokens.append(t); s.output_ids.append(t)
+   ```
+
+   关于 `chunk_limit` 放哪：**per-sequence 的 chunk 大小放 cfg/meta 就够**，调度器不必知道（本架构每步都返回全部 running，decode 会自动和正在分块 prefill 的序列同批交错；页分配 `ensure_pages(len(tokens))` 一次预留全 prompt 也依然正确）。真正只有调度器能做的是**全局每步 token 预算**（`max_num_batched_tokens`）——per-sequence 上限在"多条序列同时 prefill"时挡不住步内 token 膨胀；以及若要 chunked prefill 省显存（大 prompt 只先占几页就开工），得让 `_try_admit` 别按整条 prompt 预留。这两条是优化，不是正确性必需。
+4. **抢占 + watermark**：`num_free` 低于水位线时，把 running 中最新的序列踢回 waiting（`num_cached=0`，块全还池），轮到它时整体重 prefill。先做"重算式抢占"就够，写时复制式换出可以先不做。注意踢回前必须**清状态**——`num_cached=0`、`finished=False`、`free_seq` 还块，保住"waiting 里没有活跃页表"的不变量（注意此时 tokens 已含部分生成结果，所以不变量是"全部待处理"，不是"tokens==prompt"）。
+   **实现抢占时几乎必踩的四个坑**（都是实测过的）：
+   - **只凑够水位线、却不覆盖 running 的增长需求**：把水位线当作"腾出 danger 个块"的目标，可 `_try_admit` + `ensure_pages` 下一步就把它们花光，正在 decode 的序列再要新块时仍然 `assert` 崩。抢占必须按**本步实际缺口**来算：`缺口 = Σ running 本步要新分配的块 − num_free`，而不是"低于水位就踢"。**且缺口必须每踢掉一条就重算**——踢掉一条序列会同时改变等式两边（它的需求退出 `Σ`，它的块加回 `num_free`），尤其当踢掉的是正在 chunked prefill 的长序列时，缺口可能从很大直接归零。实测（3 条 decode + 1 条 chunked-prefill 长序列、初始空闲 1 块）：缺口只算一次会踢 3 条（含 2 条无辜 decode），每踢一次重算只踢 1 条。
+   - **腾出的块不能又被准入花光**：`preempt` 之后直接 `try_admit`，try_admit 只看 `num_free`，会把刚腾出来、本该留给 running 增长的块答应给新序列——又回到刚才那个崩。正确顺序是：①按缺口踢到 `缺口 ≤ num_free`；②**立即为 running `ensure_pages` 分配页**（让 `num_free` 如实下降到"已扣除 running 所需"）；③**再**用剩下的块做准入，**且准入时立刻 `ensure_pages`**。第③步的"立刻分配"很容易漏：`ensure_pages` 只写在 `try_admit` 之后的循环里（或之前）都不行——新准入的序列本步页表是空的，`padded_tables` 会把它整行填 0，于是 `write_lookup`/`read_idx` 把它的 token 全映射到 **0 号块**，静默覆写别人的 KV / 读到垃圾，比崩更难查。
+   - **preempt 要能安全终止**：`while 缺口 > num_free: preempt()` 必须配"至少留一条 running（`if len(running) <= 1: return False`）"和"挑不到人就 `break`"，否则缺口永远补不上时会一路踢到 running 空、`pop()` 抛 `IndexError`，或死循环。牺牲者取 running **最新**（计算丢弃最少）+ 被抢占者 `waiting.appendleft`（队首）→ 严格 FCFS：最老的序列永远不会被抢，必然跑完，系统收敛。
+   - **livelock / 饥饿**：`preempt` 从 running 末尾弹（最新）、`waiting.append`（队尾）放回，于是被抢占者很快又被 admit、又落回 running 末尾、又被当成"最新"优先踢——同一批序列无限轮转，每条每轮只前进 1 个 token。规避：牺牲者按"本步缺口 + 优先级"选，被抢占者 `waiting.appendleft`（队首，优先重跑），并保证"刚 admit 的序列本步不再被抢占"。
+   - **排队者优先于 running**：抢占只在 `waiting` 非空时触发，等于让新来的挤掉正在跑的；而更常见、更危险的情形是**没有排队者、running 自己把块吃光**——这个分支不会被抢占覆盖，照样崩。触发条件要和 `waiting` 解耦。
+   - **缺口如何兜底**：若池子连"单条最长序列跑到完成"都装不下，抢占救不了（可抢占的对象里没有能腾出足够块的人）。要么在 admit 时拒绝装不下的序列，要么保证池子 ≥ 单条序列上限 + 余量。
+   还有两个系统性细节：**`keep_cache` 会话序列不参与抢占**（它不在 running，无法回收，会长期占块）；**若哪天真的抢占了会话序列，`resume()` 的 `assert seq_id in tables` 会失败**（页表已被 `free_seq` 删掉），会话彻底报废——所以策略上要么排除会话序列，要么给它单独的重建路径。
+5. **prefix cache（自动前缀缓存）+ 写时复制**——两个不同层次的东西，别混为一谈：
+   - **prefix sharing（前缀共享）**是目标/行为：多条序列的公共前缀的 KV 只存一份物理块、大家共用。
+   - **prefix cache（自动前缀缓存）**是跨请求**发现并复用**共享前缀的机制：给"已填满的块"按内容算哈希（哈希要把前缀链串起来：`key = hash(prev_key, tuple(块内token))`），存 `hash→block` 表；新序列准入时从头逐块查哈希，命中就 `ref_count++` 并直接挂进自己的页表，未命中的后缀才真 prefill。**命中长度要计入 `num_cached`**，这样 prefill 只算后缀。配 **引用计数 + LRU 逐出**（`ref_count==0` 的已注册块可被回收复用），这顺带解决了"空闲会话占块"的问题。
+   - **写时复制（COW）只在"共享的块还要被写"时才需要**。关键：**块一旦填满，内容就永远不变**，所以跨请求前缀共享只涉及*满块*，它们只读——**引用计数就够了，不需要 COW**。只有当你共享*最后一个未满的块*时才要 COW：典型场景是同一个请求内 fork / 并行采样（n>1、beam search），两条序列共享同一个部分块、之后内容分叉。所以 vLLM 的 automatic prefix caching 本质上只需要哈希表+引用计数，COW 是 fork/采样场景的事。
+   - 两个集成坑：① `num_free_blocks` 的口径要改成"真正空闲 + 可逐出的已缓存块"，否则抢占会误判块不够；② 前缀命中后准入序列一进来就 `num_cached>0`、页表非空，打破了 `_try_admit` "waiting 里是裸序列"的不变量——准入逻辑要改成"只补后缀的块"，且 `resume`/页表重建别把命中的前缀抹掉。
+6. **采样进阶：per-sequence 采样参数**：现在的 `sample(logits, temperature, top_k)` 是"整批一套参数"，但 continuous batching 把**不同请求的 logits 拼在同一批**里，每个请求该有自己的采样设置（`temperature/top_k/top_p/repetition_penalty/max_new_tokens/seed/stop`）——这就是 per-sequence 采样参数：`logits[meta.last_idx]` 是一个 `[B, vocab]` 矩阵，要**按行**用各自请求的参数采样（例如请求 A 要 greedy、请求 B 要 `temp=0.7,top_p=0.9`，必须能在同一步里共存）。做法：`Sequence` 挂一个 `SamplingParams`；`sample` 改成遍历 B 行、每行读自己的参数（B 很小，Python 循环足够，先求正确）；`top_k`/`top_p` 要逐行算（不能像现在这样整批共用一个 `k`）；`repetition/presence/frequency penalty` 天然是 per-sequence 的——它依赖该序列自己的 token 历史，`torch.bincount(该行 tokens)` 后对该行 logits 做惩罚。真要向量化时按"参数相同的行分组、组内批量算"（vLLM 就是这么做的）。再往后还有 presence penalty 与 logprobs 返回（`log_softmax` 取选中 token + top-n 候选的概率）。
 
 ## 建议的开工动作
 
