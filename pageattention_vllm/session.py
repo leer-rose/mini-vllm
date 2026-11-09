@@ -36,38 +36,57 @@ class Session:
     也去掉思考，只能每轮从头重渲染，那等于放弃前缀缓存。
     """
 
-    def __init__(self, engine, temperature = 0.4, top_k = 10, top_p = 0.9,
+    def __init__(self, engine, temperature = 0.0, top_k = 10, top_p = 0.9,
                  repetition_penalty = 1.1, presence_penalty = 0.0,
                  frequency_penalty = 0.0, stop = None,
                    seed = None, logprobs = None, system_prompt=None,
-                   enable_thinking = None):
+                   enable_thinking = None, max_new_tokens = None, max_input_tokens = None):
         self.engine, self.messages = engine, []
         self.seq = None
         self.last_reasoning = ""
         # 不传就跟随引擎配置
         self.enable_thinking = (engine.cfg.enable_thinking if enable_thinking is None
                                 else enable_thinking)
+        max_new_t = max_new_tokens if max_new_tokens is not None else self.engine.cfg.max_new_tokens
+        max_input_t = max_input_tokens if max_input_tokens is not None else self.engine.cfg.max_input_tokens
         self.spam = SamplingParams(temperature, top_k, top_p, repetition_penalty, presence_penalty,
-                                    frequency_penalty, list(stop) if stop else [], seed, logprobs)
+                                    frequency_penalty, list(stop) if stop else [], seed, logprobs, 
+                                    max_new_t, max_input_t)
         if system_prompt:
             self.messages.append({"role": "system", "content": system_prompt})
 
     def add_request(self, user_text):
-        self.messages.append({"role": "user", "content": user_text})
+        old_len = len(self.seq.tokens) if self.seq is not None else 0
         if self.seq is None:
             ids = self.engine.tokenizer.apply_chat_template(
                 self.messages, tokenize=True, add_generation_prompt=True,
                 enable_thinking=self.enable_thinking, return_dict=False)
-            self.seq = Sequence(tokens=list(ids), keep_cache=True, sp = self.spam)
-            self.engine.scheduler.add(self.seq)
         else:
             # 不用 str.format：user_text 里出现花括号也不会炸
             suffix = (TURN_SUFFIX_THINK_ON if self.enable_thinking
                       else TURN_SUFFIX_THINK_OFF)
             ids = self.engine.tokenizer(TURN_PREFIX + user_text + suffix,
                                         add_special_tokens=False)["input_ids"]
+            
+        if len(ids) > self.max_input_tokens:
+            return False
+        if old_len + len(ids) + self.spam.max_new_tokens > self.engine.cfg.context:
+            return False
+        self.messages.append({"role": "user", "content": user_text})
+        if self.seq is None:
+            self.seq = Sequence(tokens=list(ids), keep_cache=True, sp = self.spam)
+        else:
             self.seq.tokens.extend(ids)
-            self.engine.scheduler.resume(self.seq)
+
+        self.engine.add_session(self.seq)
+        return True
+
+    async def wait_answer(self):
+        if self.seq is None or self.seq.done is None:
+            raise RuntimeError("还没有提交请求")
+
+        await self.seq.done.wait()
+        return self.get_answer()
 
     def get_answer(self):
         raw = self.engine.tokenizer.decode(self.seq.output_ids, skip_special_tokens=True)

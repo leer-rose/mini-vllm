@@ -5,6 +5,8 @@ class  Scheduler:
         self.cache, self.max_seqs = cache, max_seqs
         self.waiting, self.running = deque(), []
         self.finished_and_cached = []
+        self.rejected = []
+
 
     def add(self, seq):
         self.waiting.append(seq)
@@ -25,6 +27,7 @@ class  Scheduler:
                         seq.keep_cache = False
                         seq.num_cached = 0
                     seq.finished = True
+                    self.rejected.append(seq)
                     continue
                 if need > avail:
                     break
@@ -45,6 +48,7 @@ class  Scheduler:
                         seq.keep_cache = False
                         seq.num_cached = 0
                     seq.finished = True
+                    self.rejected.append(seq)
                     continue
                 if need > avail:
                     break
@@ -67,6 +71,16 @@ class  Scheduler:
         for s in self.running:
             self.cache.ensure_pages(s.seq_id, len(s.tokens))
         self.try_admit()
+        #若这个时候running里面没有序列，而waiting里有，说明完成序列的cache占用的太多了
+        while not self.running and self.waiting:
+            self.preempt()
+            self.try_admit()
+        #显示保证没有序列在waiting里时是返回None
+        #这个保证一直成立，只有在出现破坏性的bug或逻辑重构时才会用到这个契约来进行提醒
+        if not self.running:
+            assert not self.waiting, "running 为空但 waiting 非空"
+            return None
+
         return self.running
 
     def preempt(self):
@@ -87,17 +101,20 @@ class  Scheduler:
         seq.keep_cache = False
         return ret
 
-    def resume(self, seq):
-        seq.finished = False
-        self.waiting.append(seq)
-
+    def take_rejected(self):
+        ret, self.rejected = self.rejected, []
+        return ret
+    
     def drop_finished(self):
         """回合结束 != 序列销毁: 普通序列还块出系统; 会话序列(keep_cache)只离开
         running(让run_until_done能停), 页表原地保留等下一轮resume"""
+        ret = []
         for s in [s for s in self.running if s.finished]:
             self.running.remove(s)
+            ret.append(s)
             if not s.keep_cache:
                 self.cache.free_seq(s.seq_id)
                 s.num_cached = 0
             else:
                 self.finished_and_cached.append(s)
+        return ret

@@ -1,9 +1,10 @@
 import torch
 import time
-from transformers import AutoModelForCausalLM, AutoTokenizer
+import queue
+import asyncio
+from transformers import AutoModelForCausalLM, AutoTokenizer, TorchAoConfig
 from torchao.quantization import quantize_, Int4WeightOnlyConfig
 from torchao.quantization.quantize_.workflows.int4.int4_packing_format import Int4PackingFormat
-from transformers import TorchAoConfig
 from sequence import Sequence
 from paged_cache import PagedKVCache
 from meta import build_step_meta
@@ -20,14 +21,16 @@ class MiniConfig:
     block_size: int = 16
     num_blocks: int = 2048
     max_seq: int = 8
-    max_new_tokens: int = 4096
+    max_new_tokens = 4096
+    max_input_tokens = 8192
     limit_prefill_chunk: int = 64
     context: int = 32*1024 #默认32k
-    enable_thinking: bool = True  # Qwen3 思考模式; 关掉后模板会补一个空思考块
+    enable_thinking: bool = False  # Qwen3 思考模式; 关掉后模板会补一个空思考块
     flat_for_add: bool = False
 
 class MiniVLLM:
     def __init__(self, cfg):
+        self.wake = asyncio.Event()
         self.cfg = cfg
         self.tokenizer = AutoTokenizer.from_pretrained(cfg.model_id)
         self.model = AutoModelForCausalLM.from_pretrained(
@@ -44,53 +47,63 @@ class MiniVLLM:
         eos = self.model.generation_config.eos_token_id
         self.eos_ids = set(eos if isinstance(eos, (list, tuple)) else [eos]) | {self.tokenizer.eos_token_id}
 
-    @torch.no_grad()
-    def step(self):
-        seqs = self.scheduler.schedule()
-        if not seqs:
-            return False
-        
-        meta = build_step_meta(seqs,self.cache,self.cfg.limit_prefill_chunk)
-        logits = forward_flat(self,meta)
-        nxt = self.sample(logits[meta.last_idx], meta.seqs)
+    def add_session(self, seq):
+        # 每轮生成单独记账: times[0] 是提交时刻, 之后每个输出 token 追加一个
+        seq.times = [time.perf_counter()]
+        seq.finished = False
+        seq.done = asyncio.Event()
+        self.scheduler.add(seq)
+        self.wake.set()
+
+    async def serve(self):
+        while True:
+            seqs = self.scheduler.schedule()
+            self.notify_finished(self.scheduler.take_rejected())
+
+            if seqs is None:
+                # running 和 waiting 都为空，可以等待新请求
+                self.wake.clear()
+                await self.wake.wait()
+                continue
+
+            finished = await self.step(seqs)
+            self.notify_finished(finished)
+            # 让等待 done 的 Session 有机会运行
+            await asyncio.sleep(0)
+
+
+    async def step(self, seqs):
+        """推进一步。返回本步结束的序列, 由调用方决定怎么通知。"""
+        with torch.no_grad():
+            meta = build_step_meta(seqs, self.cache, self.cfg.limit_prefill_chunk)
+            logits = forward_flat(self, meta)
+            nxt = self.sample(logits[meta.last_idx], meta.seqs)
+
+        # 等 GPU 真正算完再打时间戳; 否则测到的是 kernel 入队时间
+        torch.cuda.synchronize()
+        now = time.perf_counter()
+
         for b, s in enumerate(seqs):
             s.num_cached += int(meta.new_token[b])
-            if s.num_cached < len(s.tokens):
+            if s.num_cached < len(s.tokens):      # prefill 还没走完, 这一步不产 token
                 continue
-            t = int(nxt[b])
-            if t in self.eos_ids or len(s.output_ids) >= self.cfg.max_new_tokens or len(s.tokens) >= self.cfg.context:
+            k = int(nxt[b])
+            budget = s.sp.max_new_tokens
+            hit_eos = (not s.sp.ignore_eos) and k in self.eos_ids
+            if hit_eos or len(s.output_ids) >= budget or len(s.tokens) >= self.cfg.context:
                 s.finished = True
             else:
-                s.tokens.append(t)
-                s.output_ids.append(t)
-        self.scheduler.drop_finished()
-        return True
+                s.tokens.append(k)
+                s.output_ids.append(k)
+                s.times.append(now)
+        return self.scheduler.drop_finished()
 
-    def run_until_done(self):
-        while self.scheduler.running or self.scheduler.waiting:
-            #t0 = time.perf_counter()
-            self.step()
-            #torch.cuda.synchronize()
-            #print(time.perf_counter()-t0)
+    def notify_finished(self, seqs):
+        """这个函数用来通知session取结果"""
+        for s in seqs:
+            if s.done is not None:
+                s.done.set()
 
-    def generate(self, prompts, max_new_tokens=None):
-        """用来跑一轮对话测试的玩具"""
-        if max_new_tokens:
-            old, self.cfg.max_new_tokens = self.cfg.max_new_tokens, max_new_tokens
-        seqs = []
-        for p in prompts:
-            # 必须套 chat template，裸文本对 Qwen3 等于喂给了一个没见过的格式
-            ids = self.tokenizer.apply_chat_template(
-                [{"role": "user", "content": p}], tokenize=True,
-                add_generation_prompt=True,
-                enable_thinking=self.cfg.enable_thinking, return_dict=False)
-            s = Sequence(tokens=list(ids))
-            seqs.append(s); self.scheduler.add(s)
-        self.run_until_done()
-        if max_new_tokens:
-            self.cfg.max_new_tokens = old
-        return [self.tokenizer.decode(s.output_ids, skip_special_tokens=True) for s in seqs]
-    
     def sample(self, logits, seqs):
         """logits: [B, vocab] → [B]"""
         out = torch.empty(len(seqs), dtype=torch.long, device=logits.device)

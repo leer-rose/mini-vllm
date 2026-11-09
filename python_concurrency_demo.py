@@ -23,7 +23,7 @@ multiprocessing            std::thread + 独立地址空间        真并行, �
     进程      = 唯一能跑满多核做纯 Python 计算的方式, 但通信要序列化。
 """
 
-import asyncio
+import asyncio #协程
 import hashlib
 import os
 import queue
@@ -53,8 +53,11 @@ def _run_seq(fn, items):
 def _run_threads(fn, items, n=N_WORKERS):
     """线程池并发: map 会自动把 items 分发给 n 个线程, 并等全部完成。"""
     t = time.perf_counter()
+    #池里最多同时运行 n 个工作线程，任务由这 n 个线程轮流领取执行
     with ThreadPoolExecutor(max_workers=n) as ex:
         list(ex.map(fn, items))
+        #对 items 中每个元素，提交一个任务 fn(item) 到线程池
+        #并发执行 fn 处理每个 item，并按输入顺序返回结果列表。ex.map(...) 返回的是惰性迭代器，不会立即执行/收集结果
     return time.perf_counter() - t
 
 
@@ -75,7 +78,7 @@ def _py_cpu(n):
 
 def _hash_work(seed):
     """C 扩展计算: hashlib 在底层算哈希时会释放 GIL, 和 torch 的 CUDA kernel 同理。"""
-    buf = bytes([seed & 0xFF]) * (8 << 20)     # 8 MiB
+    buf = bytes([seed & 0xFF]) * (8 << 20)#创建一个长度为 1 的 bytes 对象，内容是那个单字节
     h = hashlib.sha256()
     for _ in range(8):
         h.update(buf)

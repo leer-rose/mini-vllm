@@ -23,7 +23,14 @@ class PagedKVCache:
             shp = (num_layers, num_blocks, num_kv_heads, block_size)   # 比 KV 少最后一维
             self.k_scale = torch.ones(shp, dtype=torch.float32, device=device)
             self.v_scale = torch.ones_like(self.k_scale)
+    @property
+    def num_free_blocks(self):
+        return len(self.free_blocks)
 
+    @property
+    def num_evict_blocks(self):
+        return len(self.evictable)
+    
     def add_seq(self, seq_id):
         assert seq_id not in self.tables,"该序列id已存在"
         self.tables[seq_id] = []
@@ -50,14 +57,15 @@ class PagedKVCache:
                 self.evictable[block] = None
             else:                                       # rc==0 但没缓存价值也就是非满块无hash登记的
                 self.free_blocks.append(block)
-    
-    @property
-    def num_free_blocks(self):
-        return len(self.free_blocks)
 
-    @property
-    def num_evict_blocks(self):
-        return len(self.evictable)
+    def reset(self):
+        """benchmark 用: 清回初始状态, 让每轮的起点一致"""
+        self.free_blocks = list(range(self.total_block_num))
+        self.rc = [0] * self.total_block_num
+        self.tables.clear()
+        self.evictable.clear()
+        self.hash_to_block.clear()
+        self.block_to_hash.clear()
     
     def block_key(self, prev_key, tokens):
         #tokens转为tuple是因为list不可hash，prev_key是上一个块的key，下一个块的键的生成依赖
