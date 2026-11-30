@@ -1,4 +1,7 @@
 from sequence import Sequence, SamplingParams
+import asyncio
+import torch
+from cache_hashkey import DEFAULT_CACHE_SCOPE
 
 # Qwen3 的 chat template 是"追加"式的：每条消息渲染成 <|im_start|>role\ncontent<|im_end|>\n，
 # 生成前再补一轮 assistant 前缀。
@@ -49,17 +52,30 @@ class Session:
                                 else enable_thinking)
         max_new_t = max_new_tokens if max_new_tokens is not None else self.engine.cfg.max_new_tokens
         max_input_t = max_input_tokens if max_input_tokens is not None else self.engine.cfg.max_input_tokens
-        self.spam = SamplingParams(temperature, top_k, top_p, repetition_penalty, presence_penalty,
-                                    frequency_penalty, list(stop) if stop else [], seed, logprobs, 
-                                    max_new_t, max_input_t)
+        self.spam = SamplingParams(
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+            frequency_penalty=frequency_penalty,
+            stop=list(stop) if stop else [],
+            seed=seed,
+            logprobs=logprobs,
+            max_new_tokens=max_new_t,
+            max_input_tokens=max_input_t,
+        )
         if system_prompt:
             self.messages.append({"role": "system", "content": system_prompt})
 
-    def add_request(self, user_text):
+    def add_request(self, user_text, *, stream=False):
+        if self.seq is not None and not self.seq.finished:
+            raise RuntimeError("上一轮请求尚未完成")
+
         old_len = len(self.seq.tokens) if self.seq is not None else 0
         if self.seq is None:
             ids = self.engine.tokenizer.apply_chat_template(
-                self.messages, tokenize=True, add_generation_prompt=True,
+                self.messages + [{"role": "user", "content": user_text}], tokenize=True, add_generation_prompt=True,
                 enable_thinking=self.enable_thinking, return_dict=False)
         else:
             # 不用 str.format：user_text 里出现花括号也不会炸
@@ -67,28 +83,57 @@ class Session:
                       else TURN_SUFFIX_THINK_OFF)
             ids = self.engine.tokenizer(TURN_PREFIX + user_text + suffix,
                                         add_special_tokens=False)["input_ids"]
-            
-        if len(ids) > self.max_input_tokens:
-            return False
+        
+        if len(ids) > self.spam.max_input_tokens:
+            return "prompt too long"
         if old_len + len(ids) + self.spam.max_new_tokens > self.engine.cfg.context:
-            return False
+            return "output may out of context"
         self.messages.append({"role": "user", "content": user_text})
+
         if self.seq is None:
             self.seq = Sequence(tokens=list(ids), keep_cache=True, sp = self.spam)
+            #若有frequency_penalty才创建count_seen_tokens
+            if self.seq.sp.frequency_penalty:
+                self.seq.count_seen_tokens = torch.bincount(torch.tensor(self.seq.tokens, device=self.engine.cfg.device),
+                                    minlength=self.engine.vocab_size)
+            #不直接进行count_seen_tokens的bool复用是因为之后step每一步都要进行bool转换开销大
+            if self.seq.sp.repetition_penalty != 1.0 or self.seq.sp.presence_penalty:
+                self.seq.seen_tokens = torch.zeros(
+                            self.engine.vocab_size, dtype=torch.bool, device=self.engine.cfg.device
+                        )
+                self.seq.seen_tokens[
+                    torch.tensor(self.seq.tokens, device=self.engine.cfg.device)
+                ] = True
         else:
             self.seq.tokens.extend(ids)
+            if self.seq.count_seen_tokens is not None:
+                self.seq.count_seen_tokens += torch.bincount(torch.tensor(ids, device=self.engine.cfg.device),
+                                    minlength=self.engine.vocab_size)
+            if self.seq.seen_tokens is not None:
+                self.seq.seen_tokens[torch.tensor(ids, device=self.engine.cfg.device)] = True
 
-        self.engine.add_session(self.seq)
-        return True
+        self.engine.submit(self.seq, stream=stream, cache_scope=DEFAULT_CACHE_SCOPE)
+        return None
 
-    async def wait_answer(self):
+    async def stream_answer(self):
+        if self.seq is None or self.seq.out is None:
+            raise RuntimeError("请先用 add_request(..., stream=True) 提交请求")
+
+        while True:
+            token = await self.seq.out.get()
+            if token is None:
+                self.answer()#将tokens加入messages中
+                return
+            yield token
+
+    async def get_answer(self):
         if self.seq is None or self.seq.done is None:
             raise RuntimeError("还没有提交请求")
 
         await self.seq.done.wait()
-        return self.get_answer()
+        return self.answer()
 
-    def get_answer(self):
+    def answer(self):
         raw = self.engine.tokenizer.decode(self.seq.output_ids, skip_special_tokens=True)
         self.seq.output_ids.clear()
         self.last_reasoning, answer = split_thinking(raw)
@@ -96,7 +141,8 @@ class Session:
         self.messages.append({"role": "assistant", "content": raw})
         return answer
     
-    def close(self):
-        """会话结束才真正还块; 活着的会话一直占着自己的页(这正是'上下文还在cache里'的含义)"""
-        if self.seq is not None and self.seq.seq_id in self.engine.cache.tables:
-            self.engine.cache.free_seq(self.seq.seq_id)
+    def cancel(self):
+        """中途取消会话"""
+        if self.seq is not None:
+            self.seq.finish_reason = "canceled"
+            self.engine.cancel(self.seq)

@@ -1,6 +1,9 @@
 #kvcache的类模块
 import torch
 from collections import OrderedDict
+import time
+from cache_hashkey import make_block_key
+
 class PagedKVCache:
     def __init__(self,num_layers,num_kv_heads,head_dim,num_blocks,block_size,dtype,device):
         self.num_layers = num_layers
@@ -32,7 +35,7 @@ class PagedKVCache:
         return len(self.evictable)
     
     def add_seq(self, seq_id):
-        assert seq_id not in self.tables,"该序列id已存在"
+        assert seq_id not in self.tables,"seq_id already in tables"
         self.tables[seq_id] = []
 
     def free_seq(self, seq_id):
@@ -48,13 +51,13 @@ class PagedKVCache:
             if key is not None:
                 self.hash_to_block.pop(key, None)
             return block
-        raise RuntimeError("块耗尽")
+        raise RuntimeError("out of memory")
 
     def release(self, block):
         self.rc[block] -= 1
         if self.rc[block] == 0:
             if block in self.block_to_hash:                        # rc==0 且有复用价值
-                self.evictable[block] = None
+                self.evictable[block] = time.perf_counter()
             else:                                       # rc==0 但没缓存价值也就是非满块无hash登记的
                 self.free_blocks.append(block)
 
@@ -66,11 +69,24 @@ class PagedKVCache:
         self.evictable.clear()
         self.hash_to_block.clear()
         self.block_to_hash.clear()
+
+    def clear_evictable(self, max_keep_time):
+        now = time.perf_counter()
+        #在遍历过程中dict不能改，要先收集再删除
+        expired = [b for b, t in self.evictable.items() if now - t >= max_keep_time]
+        for block in expired:
+            del self.evictable[block]
+            self.free_blocks.append(block)
+            key = self.block_to_hash.pop(block, None)
+            if key is not None:
+                self.hash_to_block.pop(key, None)
     
-    def block_key(self, prev_key, tokens):
+    def block_key(self, prev_key, tokens, scope):
         #tokens转为tuple是因为list不可hash，prev_key是上一个块的key，下一个块的键的生成依赖
         #上一个块就可以保证相同内容不同位置的键不一样，hash()求的是(prev_key, tuple(tokens))这个元组的键
-        return hash((prev_key, tuple(tokens)))     # 第一块 prev_key = None
+        if len(tokens) != self.block_size:
+            raise ValueError("只有满块才能登记前缀缓存键")
+        return make_block_key(prev_key, tokens, scope)
 
     def ensure_pages(self, seq_id, end_pos):
         """保证逻辑位置 [0, end_pos) 都有物理页可写. 返回本次新分配的块数"""
@@ -94,16 +110,17 @@ class PagedKVCache:
             self.rc[new] = 1
             table[block_idx] = new
  
-    def try_prefix_match(self, tokens):
+    def try_prefix_match(self, tokens, scope):
         """此函数不进行元数据的修改只是返回匹配的数据"""
-        key, blocks, matched_num = None, [], 0
+        key, blocks, keys, matched_num = None, [], [None], 0
         for i in range(0, len(tokens) - len(tokens) % self.block_size, self.block_size):
-            key = self.block_key(key, tokens[i:i+self.block_size])
+            key = self.block_key(key, tokens[i:i+self.block_size], scope)
             block = self.hash_to_block.get(key)
             if block == None:break
             blocks.append(block)
+            keys.append(key)
             matched_num += self.block_size
-        return blocks, matched_num
+        return blocks, keys, matched_num
 
     def sure_prefix_match(self, blocks):
         """此函数必须搭配try_prefix_match()使用，是用来处理元数据的"""
@@ -117,21 +134,31 @@ class PagedKVCache:
     def padded_tables(self,cache_ids):
         """给出要查询的seqid,返回经过填充的[B,max_table_num]页表张量"""
         max_num_block = max(len(self.tables[s])for s in cache_ids)
-        tables = torch.zeros(len(cache_ids),max_num_block,dtype=torch.long,device=self.device)
+        #先在cpu拼好再传到gpu
+        tables = torch.zeros(len(cache_ids),max_num_block,dtype=torch.long,device="cpu")
         for b, s in enumerate(cache_ids):
-            tables[b, :len(self.tables[s])] = torch.tensor(self.tables[s], device=self.device)
-        return tables
+            tables[b, :len(self.tables[s])] = torch.tensor(self.tables[s], device="cpu")
+        return tables.detach().clone().to(self.device)
 
-    def write_lookup(self, cache_ids, seqid_of_tok, pos):
+    def tables_cpu_rows(self,cache_ids):
+        """给出要查询的seqid,返回经过填充的[B,max_table_num]在cpu上的页表张量"""
+        max_num_block = max(len(self.tables[s])for s in cache_ids)
+        #先在cpu拼好再传到gpu
+        tables = torch.zeros(len(cache_ids),max_num_block,dtype=torch.long,device="cpu")
+        for b, s in enumerate(cache_ids):
+            tables[b, :len(self.tables[s])] = torch.tensor(self.tables[s], device="cpu")
+        return tables.detach().clone()
+
+    def write_lookup(self, cache_ids, seqid_of_tok, pos, tables=None):
         """写路径: 每个新token的(物理块号, 块内偏移), 各 [ΣT]"""
-        tables = self.padded_tables(cache_ids)#tables:[B,max_cache],第二维是每个batch对应的逻辑对物理页表
+        if tables == None:tables = self.padded_tables(cache_ids)#tables:[B,max_cache],第二维是每个batch对应的逻辑对物理页表
         block = tables[seqid_of_tok, pos // self.block_size]#block:[ΣT],里面是每个token对应的物理块
         return block, pos % self.block_size#返回的是一个元组列表，分别对应物理块及偏移量
 
-    def read_idx(self, cache_ids, total_lens):
+    def read_idx(self, cache_ids, total_lens, tables=None):
         """读路径: 每条序列整个KV的(块号,偏移)索引. 每步算一次, 所有层共用
         total_lens: [B] = num_cached + num_pending (含本步新token, 因为先写后读)"""
-        tables = self.padded_tables(cache_ids)#tables:[B,max_table_num]
+        if tables == None:tables = self.padded_tables(cache_ids)#tables:[B,max_table_num]
         B, max_L = len(cache_ids), int(total_lens.max())
         pos = torch.arange(max_L,device=self.device)#[max_L]
         pos_c = torch.minimum(pos[None, :].expand(B, max_L),(total_lens - 1)[:, None])#pos_c:[B,max_L]minimum是逐元素对比取小，expand是扩展复制为[B,max_L]
@@ -157,25 +184,25 @@ class PagedKVCache:
         amax = x.abs().amax(-1, keepdim=True)
         #amax就是把指定维度的最大值求出来，多个维度可以直接压平,clamp_min是为了下一步防除零
         scale = (amax.float() / self.qmax).clamp_min(1e-8) # [ΣT, H, 1]
-        quant = (x / scale).round().clamp(-self.qmax, self.qmax).to(self.k_pool.dtype)
+        quant = (x / scale).round().clamp(-self.qmax, self.qmax)
         #round把小数变成最接近的整数,在0.5的地方就是取到最近的偶数
         return quant, scale.squeeze(-1) # [ΣT,H,D], [ΣT,H]
 
-    def hash_register(self, meta):
-        seq = meta.seqs[0]
-        for real_block, offset, seqid, pos in zip(meta.new_block, meta.new_offset, meta.seq_of_tok, meta.pos):
-            if offset == self.block_size - 1:
-                #每个序列的token都是挨在一起的，具有局部性，换序列的时候再遍历
-                if seq.seq_id != seqid:
-                    for s in meta.seqs:
-                        if s.seq_id == seqid:
-                            seq = s
-                            break
-                prev_key = seq.block_keys[-1] if seq.block_keys else None
-                key = self.block_key(prev_key, seq.tokens[pos - self.block_size + 1:pos + 1])
+    def hash_register(self, seqs, starts):
+        """纯 host 登记。starts[i] = 本步开始前 seqs[i].num_cached。
+        本步处理区间 = [starts[i], seqs[i].num_cached)，prefill/decode 通用。"""
+        bs = self.block_size
+        for seq, start in zip(seqs, starts):
+            table = self.tables[seq.seq_id]
+            for pos in range(start, seq.num_cached):
+                if pos % bs != bs - 1:
+                    continue
+                prev = seq.block_keys[-1] if seq.block_keys else None
+                key = self.block_key(prev, seq.tokens[pos - bs + 1:pos + 1], seq.cache_scope)
                 seq.block_keys.append(key)
-                self.block_to_hash[real_block] = key
-                self.hash_to_block[key] = real_block
+                block = table[pos // bs]
+                self.block_to_hash[block] = key
+                self.hash_to_block[key] = block
 
 # ---------- 读cache: gather ----------
     def read(self, layer, block, offset):

@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light" />
+    <title>MiniChat · Mini-vLLM</title>
+    <link rel="stylesheet" href="./styles.css?v=4" />
+    <script src="./markdown.js?v=4" defer></script>
+    <script src="./pet.js?v=4" defer></script>
+    <script src="./app.js?v=4" defer></script>
+  </head>
+  <body>
+    <svg class="svg-sprite" aria-hidden="true">
+      <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+      <symbol id="icon-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16" /></symbol>
+      <symbol id="icon-settings" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10M14 4v6M6 14v6" /></symbol>
+      <symbol id="icon-code" viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14" /></symbol>
+      <symbol id="icon-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v5M14 11v5" /></symbol>
+      <symbol id="icon-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="11" height="11" rx="2" /><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" /></symbol>
+      <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18" /></symbol>
+      <symbol id="icon-arrow" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6" /></symbol>
+      <symbol id="icon-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1" /></symbol>
+      <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6" /></symbol>
+      <symbol id="icon-spark" viewBox="0 0 24 24"><path d="m12 3 1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3Z" /><path d="m19 16 .8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16Z" /></symbol>
+      <symbol id="icon-home" viewBox="0 0 24 24"><path d="m4 11 8-7 8 7M6 9v11h12V9M10 20v-6h4v6" /></symbol>
+    </svg>
+
+    <div class="app-shell">
+      <aside class="sidebar" id="sidebar" aria-label="会话侧栏">
+        <div class="brand">
+          <div class="brand-mark"><svg><use href="#icon-spark"></use></svg></div>
+          <div>
+            <div class="brand-name">MiniChat</div>
+            <div class="brand-caption">MINI-VLLM CONSOLE</div>
+          </div>
+        </div>
+
+        <button class="new-chat-button" id="newChatButton" type="button">
+          <svg><use href="#icon-plus"></use></svg>
+          <span>开启新对话</span>
+          <kbd>⌘ K</kbd>
+        </button>
+
+        <div class="sidebar-section-title">最近对话</div>
+        <nav class="conversation-list" id="conversationList" aria-label="历史对话"></nav>
+
+        <div class="sidebar-footer">
+          <button class="sidebar-action" id="sidebarSettingsButton" type="button">
+            <svg><use href="#icon-settings"></use></svg>
+            <span>连接设置</span>
+            <span class="settings-dot" id="settingsDot"></span>
+          </button>
+          <div class="local-note">会话仅保存在当前浏览器</div>
+        </div>
+      </aside>
+
+      <button class="sidebar-backdrop" id="sidebarBackdrop" type="button" aria-label="关闭侧栏"></button>
+
+      <main class="main-panel">
+        <header class="chat-header">
+          <div class="header-left">
+            <button class="icon-button mobile-menu" id="menuButton" type="button" aria-label="打开侧栏">
+              <svg><use href="#icon-menu"></use></svg>
+            </button>
+            <div class="header-title-wrap">
+              <h1 class="header-title" id="headerTitle">新对话</h1>
+              <span class="mode-badge" id="modeBadge">演示模式</span>
+              <span class="concurrency-badge" id="concurrencyBadge" hidden>0 路并发</span>
+            </div>
+          </div>
+          <div class="header-actions">
+            <button class="text-icon-button" id="previewButton" type="button" title="查看将发送的 OpenAI 格式请求">
+              <svg><use href="#icon-code"></use></svg>
+              <span>请求预览</span>
+            </button>
+            <button class="icon-button" id="settingsButton" type="button" aria-label="连接设置" title="连接设置">
+              <svg><use href="#icon-settings"></use></svg>
+            </button>
+          </div>
+        </header>
+
+        <section class="chat-scroll" id="chatScroll" aria-live="polite">
+          <div class="chat-container">
+            <div class="empty-state" id="emptyState">
+              <div class="welcome-mark"><svg><use href="#icon-spark"></use></svg></div>
+              <h2>今天想聊点什么？</h2>
+              <p>一个为你的 Mini-vLLM 准备的轻量聊天窗口</p>
+              <div class="suggestion-grid">
+                <button class="suggestion-card" type="button" data-prompt="用通俗的语言解释一下 KV Cache，并举一个例子。">
+                  <span class="suggestion-icon">⚡</span>
+                  <span><strong>理解一个概念</strong><small>用通俗的语言解释 KV Cache</small></span>
+                  <svg><use href="#icon-chevron"></use></svg>
+                </button>
+                <button class="suggestion-card" type="button" data-prompt="PagedAttention 是如何减少显存碎片并提高吞吐量的？">
+                  <span class="suggestion-icon">🧩</span>
+                  <span><strong>深入推理原理</strong><small>PagedAttention 如何提升吞吐量</small></span>
+                  <svg><use href="#icon-chevron"></use></svg>
+                </button>
+                <button class="suggestion-card" type="button" data-prompt="请给我一个使用 Python 发送 SSE 流式请求的最小示例。">
+                  <span class="suggestion-icon">⌨️</span>
+                  <span><strong>写一段代码</strong><small>Python SSE 流式请求示例</small></span>
+                  <svg><use href="#icon-chevron"></use></svg>
+                </button>
+              </div>
+            </div>
+            <div class="messages" id="messages" hidden></div>
+          </div>
+        </section>
+
+        <div class="composer-area">
+          <div class="chat-container">
+            <div class="error-banner" id="errorBanner" role="alert" hidden>
+              <span id="errorText"></span>
+              <button id="dismissErrorButton" type="button" aria-label="关闭错误提示"><svg><use href="#icon-close"></use></svg></button>
+            </div>
+            <form class="composer" id="chatForm">
+              <textarea id="messageInput" rows="1" maxlength="32000" placeholder="给 MiniChat 发送消息" aria-label="消息内容"></textarea>
+              <div class="composer-toolbar">
+                <div class="composer-meta">
+                  <span class="model-pill" id="modelLabel">qwen3-4b</span>
+                  <span class="input-hint"><kbd>Enter</kbd> 发送 · <kbd>Shift Enter</kbd> 换行</span>
+                </div>
+                <button class="send-button" id="sendButton" type="submit" aria-label="发送消息" disabled>
+                  <svg><use href="#icon-arrow"></use></svg>
+                </button>
+                <button class="stop-button" id="stopButton" type="button" aria-label="停止生成" hidden>
+                  <svg><use href="#icon-stop"></use></svg>
+                  <span>停止</span>
+                </button>
+              </div>
+            </form>
+            <div class="metrics-bar" id="metricsBar" hidden></div>
+            <p class="composer-footnote">MiniChat v4（stop 参数 + 吞吐/TTFT 统计）· 用于接口调试，模型输出可能存在错误，请注意甄别。</p>
+          </div>
+        </div>
+
+        <div class="desk-pet" id="deskPet" data-state="idle">
+          <div class="pet-speech" id="petSpeech" role="status" aria-live="polite">
+            <span id="petSpeechText">打劫，给我 token！</span>
+          </div>
+          <div class="pet-token-stream" aria-hidden="true">
+            <span class="pet-token pet-token-a">token</span>
+            <span class="pet-token pet-token-b">KV</span>
+            <span class="pet-token pet-token-c">+1</span>
+          </div>
+          <div class="pet-zzz" aria-hidden="true"><span>Z</span><span>Z</span><span>Z</span></div>
+          <div class="pet-shadow" aria-hidden="true"></div>
+          <button class="pet-character" id="petCharacter" type="button" aria-label="小深桌宠：点击互动，按住拖动" title="点我互动 · 按住拖动">
+            <span class="pet-bob">
+              <img src="./assets/deepseek-maid.png" alt="蓝发女仆装的小深桌宠" draggable="false" />
+            </span>
+          </button>
+          <div class="pet-status"><span class="pet-status-light"></span><span id="petStatusText">待机中</span></div>
+          <div class="pet-controls">
+            <button id="petResetButton" type="button" aria-label="让桌宠回到默认位置" title="回到默认位置"><svg><use href="#icon-home"></use></svg></button>
+            <button id="petHideButton" type="button" aria-label="收起桌宠" title="收起桌宠"><svg><use href="#icon-close"></use></svg></button>
+          </div>
+        </div>
+        <button class="pet-restore" id="petRestoreButton" type="button" hidden>
+          <img src="./assets/deepseek-maid.png" alt="" draggable="false" />
+          <span>召唤小深</span>
+        </button>
+      </main>
+    </div>
+
+    <dialog class="dialog settings-dialog" id="settingsDialog">
+      <form id="settingsForm">
+        <div class="dialog-header">
+          <div><h2>连接设置</h2><p>配置 OpenAI 兼容的 Chat Completions 接口</p></div>
+          <button class="icon-button dialog-close" type="button" data-close="settingsDialog" aria-label="关闭"><svg><use href="#icon-close"></use></svg></button>
+        </div>
+        <div class="dialog-body">
+          <div class="field-group">
+            <label>运行模式</label>
+            <div class="segmented-control">
+              <label><input type="radio" name="mode" value="mock" /><span>本地演示</span></label>
+              <label><input type="radio" name="mode" value="api" /><span>真实 API</span></label>
+            </div>
+            <small>本地演示只模拟流式回复，不会发送网络请求。</small>
+          </div>
+
+          <div class="api-fields" id="apiFields">
+            <div class="field-group">
+              <label for="baseUrlInput">API Base URL</label>
+              <input id="baseUrlInput" name="baseUrl" type="url" placeholder="http://127.0.0.1:8000/v1" />
+              <small>填写到 <code>/v1</code> 即可，也可以填写完整的 completions 地址。</small>
+            </div>
+            <div class="field-group">
+              <label for="apiKeyInput">API Key <span class="optional">可选</span></label>
+              <input id="apiKeyInput" name="apiKey" type="password" autocomplete="off" placeholder="sk-..." />
+              <small>通过 JSON 字段 <code>api_key</code> 和 Authorization 头一并发送；需与服务端密钥文件中注册的 Key 一致，仅保留在页面内存中。</small>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="modelInput">模型名称</label>
+            <input id="modelInput" name="model" type="text" required maxlength="200" placeholder="qwen3-4b" />
+          </div>
+
+          <div class="parameter-grid">
+            <div class="field-group">
+              <label for="temperatureInput">Temperature</label>
+              <input id="temperatureInput" name="temperature" type="number" min="0" max="2" step="0.1" required />
+            </div>
+            <div class="field-group">
+              <label for="topPInput">Top P</label>
+              <input id="topPInput" name="topP" type="number" min="0.01" max="1" step="0.05" required />
+            </div>
+            <div class="field-group">
+              <label for="maxTokensInput">Max Tokens</label>
+              <input id="maxTokensInput" name="maxTokens" type="number" min="1" max="32768" step="1" required />
+            </div>
+            <div class="field-group stream-field">
+              <label>响应方式</label>
+              <label class="switch-row"><span>SSE 流式输出</span><input id="streamInput" name="stream" type="checkbox" role="switch" /><span class="switch"></span></label>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="stopInput">停止序列 Stop <span class="optional">可选</span></label>
+            <textarea id="stopInput" name="stop" rows="2" placeholder="每行一个，例如：&#10;用户：&#10;###"></textarea>
+            <small>生成到任一序列即停止（finish_reason 为 stop）；最多 4 个、每个 64 字符。需后端把 stop 传入 SamplingParams 才会生效。</small>
+          </div>
+
+          <div class="field-group">
+            <label for="systemPromptInput">System Prompt <span class="optional">可选</span></label>
+            <textarea id="systemPromptInput" name="systemPrompt" rows="3" maxlength="8000" placeholder="例如：你是一个乐于助人的 AI 助手。"></textarea>
+          </div>
+        </div>
+        <div class="dialog-footer">
+          <button class="secondary-button" id="resetSettingsButton" type="button">恢复默认</button>
+          <div><button class="secondary-button" type="button" data-close="settingsDialog">取消</button><button class="primary-button" type="submit">保存设置</button></div>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog class="dialog request-dialog" id="requestDialog">
+      <div class="dialog-header">
+        <div><h2>请求预览</h2><p>发送给 <code>/v1/chat/completions</code> 的 JSON</p></div>
+        <button class="icon-button dialog-close" type="button" data-close="requestDialog" aria-label="关闭"><svg><use href="#icon-close"></use></svg></button>
+      </div>
+      <div class="request-endpoint"><span>POST</span><code id="requestEndpoint"></code></div>
+      <pre class="request-json" id="requestJson"></pre>
+      <div class="dialog-footer">
+        <span class="preview-note" id="previewNote"></span>
+        <div><button class="secondary-button" id="copyCurlButton" type="button"><svg><use href="#icon-copy"></use></svg>复制 cURL</button><button class="primary-button" type="button" data-close="requestDialog">完成</button></div>
+      </div>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" hidden></div>
+  </body>
+</html>

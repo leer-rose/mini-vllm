@@ -8,6 +8,22 @@ import torch
 from transformers import StoppingCriteria, StoppingCriteriaList
 
 from sequence import SamplingParams, Sequence
+from cache_hashkey import DEFAULT_CACHE_SCOPE
+from engine import Rejected
+
+
+def submit_bench(eng, seq):
+    """benchmark 使用当前的 submit 接口；非流式请求不需要 out 队列。"""
+    try:
+        eng.submit(seq, stream=False, cache_scope=DEFAULT_CACHE_SCOPE)
+    except Rejected as exc:
+        # submit 在校验失败时不会创建 done；给 benchmark 一个已完成的
+        # 本地事件，让这一组可以汇总为失败记录而不是永久等待。
+        seq.finished = True
+        seq.finish_reason = "length"
+        seq.error = exc.reason
+        seq.done = asyncio.Event()
+        seq.done.set()
 
 
 #generate 在每生成一个 token 之后调用StoppingCriteria
@@ -74,7 +90,7 @@ async def run_spec(eng, spec, seed):
     t0 = time.perf_counter()#时间墙的起始位置
     #加入引擎中，并显示保证完成信号是event
     for s in seqs:
-        eng.add_session(s)            # 写 s.times[0]，并创建本轮的 s.done
+        submit_bench(eng, s)
         assert s.done is not None
 
     # 当前 engine 由后台 serve() 持续驱动；每个 seq 完成或被拒绝时，

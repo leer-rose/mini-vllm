@@ -28,7 +28,7 @@
 | **P0 收尾** | 把在做的功能真正跑通并测过；清掉所有笔误与半接线代码 | 端到端能跑、`git` 干净、有测试 | 一条命令跑通 demo；`pytest` 全绿 |
 | **P1 基准 harness**（最高性价比） | 测吞吐 / TTFT / TPOT，与 HF `generate` 批处理、与"无 KV cache 的朴素实现"对比；画加速比曲线 | 一张曲线图 + 一段 roofline 分析 | 数字可复现（脚本 + 固定种子） |
 | **P2 API server** | OpenAI 兼容 `/v1/chat/completions` + SSE streaming，多客户端并发 | 可演示的服务系统 | 多个并发客户端同时打，continuous batching 肉眼可见 |
-| **P3 一个硬核局部** | 二选一：①换成真正的 paged attention kernel（Triton / `flash_attn_with_kvcache`）；②把 prefix cache + 抢占的收益量化 | 有 before/after 数字的优化 | 优化前后同条件对比 |
+| **P3 一个硬核局部** | 二选一：①换成真正的 paged attention kernel（Triton / `flash_attn_with_kvcache`）varlen kernal；②把 prefix cache + 抢占的收益量化 | 有 before/after 数字的优化 | 优化前后同条件对比 |
 | **P4 写出来** | README（带架构流程图）+ 一篇技术博客 | 项目的公开叙事 | 别人能照着复现 |
 
 > **P3 的第三个候选**：接一个混合架构（Qwen3.5-4B 的 Gated DeltaNet），32K 上下文下 KV 能从 2.3 GiB 降到 0.55 GiB。数字最好看，但工作量也最高——24/32 层要新写线性注意力 kernel。账目和改造清单见 [四、附录](#四附录换模型时要算的账qwen35-4b-为例)。

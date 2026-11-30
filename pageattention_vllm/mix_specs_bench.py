@@ -7,6 +7,7 @@ import torch
 from transformers import StoppingCriteria, StoppingCriteriaList
 
 from sequence import SamplingParams, Sequence
+from bench import submit_bench
 
 
 class PerRowLengthCriteria(StoppingCriteria):
@@ -184,7 +185,7 @@ async def run_spec(eng, requests, expected):
     torch.cuda.synchronize()
     t0 = time.perf_counter()
     for s in seqs:
-        eng.add_session(s)
+        submit_bench(eng, s)
         assert s.done is not None
 
     await asyncio.gather(*(s.done.wait() for s in seqs))

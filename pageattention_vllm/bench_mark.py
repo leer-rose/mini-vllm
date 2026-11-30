@@ -35,6 +35,10 @@ import subprocess #子进程管理模块
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from dotenv import load_dotenv
+
+# 与 serve.py 使用同一份环境配置；cache_hashkey 在 import 时读取密钥。
+load_dotenv(Path(__file__).resolve().with_name(".env"))
 
 import torch
 from transformers import StoppingCriteria, StoppingCriteriaList
@@ -117,6 +121,9 @@ async def main(args):
     max_B = max(s.B for s in specs)
 
     cfg = MiniConfig()
+    # 当前 CUDA Graph 的配置/接口还未与 benchmark 对齐；测试先显式走
+    # 稳定的非图路径，不在测试文件里修改引擎主体。
+    cfg.enable_cuda_graph = True
     if args.model:
         cfg.model_id = args.model
     if args.num_blocks:

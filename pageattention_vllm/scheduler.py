@@ -1,10 +1,12 @@
 from collections import deque
 
+from sequence import signal_out
+
 class  Scheduler:
     def __init__(self, cache, max_seqs):
         self.cache, self.max_seqs = cache, max_seqs
         self.waiting, self.running = deque(), []
-        self.finished_and_cached = []
+        self.finished_and_cached = []#这个列表存在是为了有缓存需求的请求，若之后没有做请求配对的想法可以删掉
         self.rejected = []
 
 
@@ -18,35 +20,37 @@ class  Scheduler:
             seq = self.waiting[0]
             #无缓存的裸序列
             if seq.num_cached == 0:
-                blocks, matched = self.cache.try_prefix_match(seq.tokens)
+                blocks, keys, matched = self.cache.try_prefix_match(seq.tokens, seq.cache_scope)
                 need = -(-len(seq.tokens) // self.cache.block_size) - len(blocks)
+                #清理超长序列
                 if need > self.cache.total_block_num:
                     self.waiting.remove(seq)
-                    if seq.keep_cache:
+                    if not seq.keep_cache and seq.seq_id in self.cache.tables:
                         self.cache.free_seq(seq.seq_id)
-                        seq.keep_cache = False
                         seq.num_cached = 0
+                        seq.block_keys.clear()
                     seq.finished = True
                     self.rejected.append(seq)
                     continue
                 if need > avail:
                     break
                 avail -= need
-                seq.keep_cache = True
                 self.cache.add_seq(seq.seq_id)
                 self.cache.sure_prefix_match(blocks)
                 self.cache.tables[seq.seq_id] = blocks
+                seq.block_keys = keys
                 self.cache.ensure_pages(seq.seq_id, len(seq.tokens))
                 seq.num_cached = matched
             #有缓存的resume序列
             else:
                 need = -(-len(seq.tokens) // self.cache.block_size) - len(self.cache.tables[seq.seq_id])
+                #清理超长序列
                 if need > self.cache.total_block_num:
                     self.waiting.remove(seq)
-                    if seq.keep_cache:
+                    if not seq.keep_cache and seq.seq_id in self.cache.tables:
                         self.cache.free_seq(seq.seq_id)
-                        seq.keep_cache = False
                         seq.num_cached = 0
+                        seq.block_keys.clear()
                     seq.finished = True
                     self.rejected.append(seq)
                     continue
@@ -98,12 +102,36 @@ class  Scheduler:
             self.waiting.appendleft(seq)
         self.cache.free_seq(seq.seq_id)
         seq.num_cached = 0
-        seq.keep_cache = False
+        seq.block_keys.clear()
         return ret
 
     def take_rejected(self):
+        """只有在context设置的比memory pool大的时候才会用到这个函数
+        清理cache已经在try_admit里进行过了，返回拒绝列表和reason"""
         ret, self.rejected = self.rejected, []
-        return ret
+        return ret, "context out of memory pool"
+    
+    def cancel_requested(self):
+        """只进行缓存清理，不设置finish和reason,返回清理列表和reason"""
+        ret = []
+        #finish_and_cached在现有的架构里会一直为空，这里就不遍历它
+        for s in [s for s in self.running if s.cancel_requested]:
+            ret.append(s)
+            self.running.remove(s)
+            if s.seq_id in self.cache.tables:
+                self.cache.free_seq(s.seq_id)
+                s.num_cached = 0
+                s.block_keys.clear()
+            
+        for s in [s for s in self.waiting if s.cancel_requested]:
+            ret.append(s)
+            self.waiting.remove(s)
+            if s.seq_id in self.cache.tables:
+                self.cache.free_seq(s.seq_id)
+                s.num_cached = 0            
+                s.block_keys.clear()
+
+        return ret, "canceled"
     
     def drop_finished(self):
         """回合结束 != 序列销毁: 普通序列还块出系统; 会话序列(keep_cache)只离开
@@ -115,6 +143,7 @@ class  Scheduler:
             if not s.keep_cache:
                 self.cache.free_seq(s.seq_id)
                 s.num_cached = 0
+                s.block_keys.clear()
             else:
                 self.finished_and_cached.append(s)
         return ret

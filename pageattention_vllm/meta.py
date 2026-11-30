@@ -31,8 +31,9 @@ def build_step_meta(seqs, cache, limit_prefill_chunk):
                dtype=torch.long,device=device)#若不进行prefill_chunk则取全
     pos = torch.cat([torch.arange(s.num_cached,min(len(s.tokens),s.num_cached+limit_pre_num),device=device) for s in seqs])#pos:[ΣT]每个token在各自seq里的位置
     cache_ids = [s.seq_id for s in seqs]
-    new_block, new_offset = cache.write_lookup(cache_ids, seq_of_tok, pos)
+    tables = cache.padded_tables(cache_ids)
+    new_block, new_offset = cache.write_lookup(cache_ids, seq_of_tok, pos, tables = tables)
     total = torch.tensor([min(len(s.tokens),s.num_cached+limit_pre_num) for s in seqs], device=device)
-    read_block, read_offset, key_mask = cache.read_idx(cache_ids,total)
+    read_block, read_offset, key_mask = cache.read_idx(cache_ids, total, tables = tables)
     return StepMeta(seqs, flat_tokens, pos, seq_of_tok, cu_seqlens,new_block, 
                     new_offset, read_block, read_offset, key_mask, cu_seqlens[1:]-1, new_token)
