@@ -10,11 +10,11 @@ class StepMeta:
     cu_seqlens: torch.Tensor       # [B+1]
     new_block: torch.Tensor        # [ΣT]  写cache用(每token的物理块号/偏移)
     new_offset: torch.Tensor
-    read_block: torch.Tensor       # [B, max_L] 读cache用(全层共用)
-    read_offset: torch.Tensor
-    key_mask: torch.Tensor         # [B, max_L]
     last_idx: torch.Tensor         # [B]
     new_token: torch.Tensor
+    tables: torch.Tensor           #[B, max_len_for_tables]
+    total_lens: torch.Tensor       #[B]
+    max_q_len: int
 
 def build_step_meta(seqs, cache, limit_prefill_chunk):
     #seqs:[B]
@@ -34,6 +34,6 @@ def build_step_meta(seqs, cache, limit_prefill_chunk):
     tables = cache.padded_tables(cache_ids)
     new_block, new_offset = cache.write_lookup(cache_ids, seq_of_tok, pos, tables = tables)
     total = torch.tensor([min(len(s.tokens),s.num_cached+limit_pre_num) for s in seqs], device=device)
-    read_block, read_offset, key_mask = cache.read_idx(cache_ids, total, tables = tables)
+    max_q_len = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
     return StepMeta(seqs, flat_tokens, pos, seq_of_tok, cu_seqlens,new_block, 
-                    new_offset, read_block, read_offset, key_mask, cu_seqlens[1:]-1, new_token)
+                    new_offset, cu_seqlens[1:]-1, new_token, tables, total, max_q_len)

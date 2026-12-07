@@ -1,5 +1,7 @@
 import torch
 import torch.nn.functional as F
+from paged_attention_decode_kernal import page_attention_decode
+from paged_attention_prefill_kernal import page_attention_prefill
 
 class DecodeGraphRunner:
     def __init__(self, engine, batch_size, max_len, pool):
@@ -68,44 +70,6 @@ def forward_flat(engine, meta):
     cos, sin = emb.cos().to(engine.cfg.dtype), emb.sin().to(engine.cfg.dtype)
     rot = lambda t: torch.cat([-t[..., head_dim//2:], t[..., :head_dim//2]],-1)
 
-    t_new  = meta.cu_seqlens[1:] - meta.cu_seqlens[:-1] #[B]
-    is_dec = (t_new == 1)
-    prefill = (~is_dec)
-    pre_idx = (~is_dec).nonzero().flatten().cpu().tolist()
-
-    #为纯decode时直接跳过
-    if pre_idx: 
-        limit_prefill_size = engine.cfg.limit_prefill_chunk * engine.cfg.block_size
-        max_T = t_new.max()#这批prefill的最大长度
-        Lmax = meta.read_block.shape[1]#这批序列的最大长度
-        B_prefill = prefill.sum().item() #转换为python int
-        q_prefill = torch.zeros((B_prefill, num_qhead, max_T, head_dim), dtype=engine.cfg.dtype, device = engine.cfg.device)
-        amask = torch.zeros(B_prefill, 1, max_T, Lmax,
-                        dtype=torch.bool, device=cache.device)
-        cu = meta.cu_seqlens.cpu().tolist()
-        #防止cpu与gpu进行同步，但是现在参与运算的都还是gpu上的张量所以就先注释掉
-        # pre_indices = prefill.nonzero(as_tuple=True)[0].cpu().tolist()
-        prefill_token_idx = torch.zeros(B_prefill, max_T, dtype=torch.long, device=engine.cfg.device)
-        prefill_valid_idx = torch.zeros(B_prefill, max_T, dtype=torch.bool, device=engine.cfg.device)
-        for i, b in enumerate((prefill).nonzero().flatten().tolist()):
-            t0, t1 = cu[b], cu[b + 1]
-            prefill_token_idx[i, :(t1-t0)] = torch.arange(start=t0, end=t1, device=prefill_token_idx.device)
-            prefill_valid_idx[i, :(t1-t0)] = True
-            num_prefill_tokens = meta.seqs[b].num_pending if meta.seqs[b].num_pending <= limit_prefill_size else limit_prefill_size
-            causal = torch.arange(Lmax, device=engine.cfg.device)[None, :] <= (
-                    meta.seqs[b].num_cached + torch.arange(num_prefill_tokens, device=engine.cfg.device)[:, None])
-            amask[i, 0, :(t1-t0)] = meta.key_mask[b][None, :] & causal#这里的数学结果等价于causal
-            # padding query 最后会丢弃，避免整行全 masked 产生无意义结果
-            amask[i, 0, (t1-t0):] = True
-    o = torch.empty(x.shape[0], num_qhead*head_dim,dtype=engine.cfg.dtype, device=engine.cfg.device)
-
-    #decode的准备
-    has_decode = True if is_dec.any() else None
-    decode_mask = meta.key_mask[is_dec]
-    decode_all_valid = bool(decode_mask.all())   # 每个 step 一次
-    q_rows = meta.cu_seqlens[:-1][is_dec]# 每条decode序列在flat里那唯一一行q的索引
-    m_d    = None if decode_all_valid else decode_mask[:, None, None]            # [B_d,1,1,max_L] 只要存在性mask
-
     for i, layer in enumerate(hf.layers):
         self_att, mlp = layer.self_attn, layer.mlp
         h = layer.input_layernorm(x)
@@ -118,26 +82,9 @@ def forward_flat(engine, meta):
         q, k = rope_flat(q, k, sin, cos, rot)
 
         cache.write(i, k, v, meta.new_block, meta.new_offset)
-        K, V = cache.read(i, meta.read_block, meta.read_offset)#k:[B,H_kv,max_L,D]
-        K, V = K.to(q.dtype), V.to(q.dtype)#:[B,H,max_L,D]
-
-        # ---- fast path: 所有decode序列合成一次SDPA ----
-        if has_decode:
-            q_dec = q[q_rows].unsqueeze(2)             # [B_dec, nq, 1, dh]
-            K_d, V_d = K[is_dec], V[is_dec]                          # [B_d, nq, max_L, dh] 本来就是批量的
-            decode_o = F.scaled_dot_product_attention(q_dec, K_d, V_d, attn_mask=m_d, enable_gqa=True)   # 一次调用
-            o[q_rows] = decode_o[:, :, 0].reshape(-1, num_qhead*head_dim)
-
-        #为纯decode时直接跳过
-        #numel() 只是读取 tensor 的形状，不需要把 GPU 上的值同步回 CPU。
-        if pre_idx: 
-            q_prefill = q[prefill_token_idx].permute(0, 2, 1, 3)#q_prefill: [B, Hq, Tmax, D]
-            padding_o = F.scaled_dot_product_attention(q_prefill,K[prefill],
-                            V[prefill],attn_mask=amask,enable_gqa=True,)
-            # SDPA 输出 [B, Hq, T, D]；先转成 [B, T, Hq*D] 才能进 o_proj
-            padding_o = padding_o.transpose(1, 2).reshape(B_prefill, max_T, num_qhead * head_dim)
-            flat_idx = prefill_token_idx[prefill_valid_idx]#mask 和 x 同 shape 时，结果完全展平成一维，True 的个数就是长度
-            o[flat_idx] = padding_o[prefill_valid_idx]
+        o = page_attention_prefill(q, engine.cache.k_pool[i], engine.cache.v_pool[i],engine.cache.k_scale[i],
+                                    engine.cache.v_scale[i], meta.cu_seqlens, meta.tables, meta.total_lens, meta.max_q_len)\
+                            .reshape(x.shape[0], engine.num_qheads * engine.head_dim).to(engine.cfg.dtype)
         attn_out = self_att.o_proj(o)#[ΣT,hidden_dim]
         x = x + attn_out
         h = layer.post_attention_layernorm(x)
@@ -160,13 +107,6 @@ def forward_decode(engine, tokens, pos, tables, total_lens, max_L):
     new_block = tables[rows, pos // bs]
     new_offset = pos % bs
 
-    # read 索引全部在 device 上算，不再走 padded_tables / read_idx
-    key_pos = torch.arange(max_L,device=device)#[max_L]
-    pos_c = torch.minimum(key_pos[None, :].expand(B, max_L),(total_lens - 1)[:, None])
-    read_block = tables[rows[:, None], pos_c // bs]#block:[B,max_L] rows广播为[B,max_L]
-    read_offset = pos_c % bs#offset:[B,max_L]
-    mask = key_pos[None, :] < total_lens[:, None]#mask:[B,max_L]bool
-
     x = hf.embed_tokens(tokens)                      # [B, hidden]
 
     # RoPE 的 cos/sin 依赖 pos，用现有的 rope_flat
@@ -187,15 +127,9 @@ def forward_decode(engine, tokens, pos, tables, total_lens, max_L):
         q, k = rope_flat(q, k, sin, cos, rot)        # [B, H, D]
 
         cache.write(i, k, v, new_block, new_offset)
-        K, V = cache.read(i, read_block, read_offset)
-        K, V = K.to(q.dtype), V.to(q.dtype)
-
-        # 关键：始终传 mask，不做 bool(all()) 的 host 判断
-        o = F.scaled_dot_product_attention(
-            q.unsqueeze(2), K, V,
-            attn_mask=mask[:, None, None],
-            enable_gqa=True,
-        )[:, :, 0].reshape(B, engine.num_qheads * engine.head_dim)
+        o = page_attention_decode(q, engine.cache.k_pool[i], engine.cache.v_pool[i],
+                                   engine.cache.k_scale[i], engine.cache.v_scale[i], tables, total_lens)\
+                            .reshape(B, engine.num_qheads * engine.head_dim).to(engine.cfg.dtype)
 
         x = x + attn.o_proj(o)
         h = layer.post_attention_layernorm(x)
