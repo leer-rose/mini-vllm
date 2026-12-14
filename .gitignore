@@ -1,0 +1,44 @@
+# Existing local artifacts
+test1
+*.o
+*.out
+
+# Python bytecode and build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Test, lint and type-checker caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# Local environment variables and credentials
+.env
+.env.*
+!.env.example
+/pageattention_vllm/Key_managenment_system.json
+
+# Logs and default local benchmark output
+*.log
+/pageattention_vllm/bench.csv
+/pageattention_vllm/bench_hf.csv
+
+# Editors and operating systems
+.idea/
+.DS_Store
+Thumbs.db
+
+# Frontend dependencies
+node_modules/
