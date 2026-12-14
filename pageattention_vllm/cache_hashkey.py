@@ -4,11 +4,24 @@ import hmac
 import struct#把整数、浮点数等打包成固定布局的字节，或把字节按固定布局解析回 Python 值
 import json
 import os
+from pathlib import Path
 
 
 # 本地单用户/benchmark 使用这个默认作用域
 DEFAULT_CACHE_SCOPE = b"local"
-SERVER_SECRET = os.environ["MINIVLLM_TENANT_SECRET"].encode("utf-8")
+_secret = os.environ.get("MINIVLLM_TENANT_SECRET")
+if not _secret:
+    raise RuntimeError(
+        "MINIVLLM_TENANT_SECRET is not set; "
+        "copy pageattention_vllm/.env.example to .env and fill in a secret"
+    )
+SERVER_SECRET = _secret.encode("utf-8")
+
+# 默认读取与本文件同目录的密钥表；可用 MINIVLLM_KEY_FILE 指向别处
+_KEY_FILE = Path(
+    os.environ.get("MINIVLLM_KEY_FILE")
+    or Path(__file__).resolve().with_name("Key_managenment_system.json")
+)
 
 
 def make_block_key(prev_key: bytes | None, token_ids: list[int], scope: bytes) -> bytes:
@@ -61,6 +74,6 @@ def derive_cache_scope(api_key: str) -> bytes:
 
 def authenticate_request(key):
     """现在只实现了读，所有的api key都直接在json文件里编辑，之后可以把json换成sqlite3"""
-    with open("/home/augenster/pytorch_and_model/pageattention_vllm/Key_managenment_system.json", encoding="utf-8") as f:
+    with open(_KEY_FILE, encoding="utf-8") as f:
         data = json.load(f)
     return data.get(key)

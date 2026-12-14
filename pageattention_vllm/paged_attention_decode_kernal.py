@@ -3,6 +3,23 @@ import triton.language as tl #Triton 内核的专属标准库
 import torch
 import torch.nn.functional as F
 import math
+from pathlib import Path
+from torch.utils.cpp_extension import load
+
+# load 的相对路径基于当前工作目录，而不是当前 Python 文件。
+_CUDA_KERNEL_DIR = Path(__file__).resolve().parent / "cuda_kernel"
+
+cuda_kernel = load(
+    name="paged_attention_decode",      # 模块名，必须与 .cpp 中 PYBIND11_MODULE 定义的一致
+    sources=[
+        str(_CUDA_KERNEL_DIR / "bind.cpp"),
+        str(_CUDA_KERNEL_DIR / "paged_attention_decode_kernel.cu"),
+    ],
+    extra_cflags=["-O3"],       # 传给 C++ 编译器的额外标志
+    extra_cuda_cflags=["-O3"],  # 传给 nvcc 的额外标志
+    verbose=True                # 打印详细的编译过程，方便排错
+)
+
 
 @triton.jit
 def paged_attention_decode_kernel(
@@ -118,22 +135,35 @@ def page_attention_decode(
             device=q.device,
         )
 
-    grid = (batch_size * num_q_heads,)
-    paged_attention_decode_kernel[grid](
-            q,
-            k_cache,
-            v_cache,
-            k_scale,
-            v_scale,
-            page_table,
-            seq_lens,
-            output,
-            NUM_Q_HEADS=num_q_heads,
-            NUM_KV_HEADS=num_kv_heads,
-            MAX_NUM_PAGES=page_table.shape[1],
-            BLOCK_N=page_size,
-            HEAD_DIM=head_dim,
-            SCALE=1.0 / math.sqrt(head_dim),
-            num_warps=4,
+    #此乃trtion路径
+    # grid = (batch_size * num_q_heads,)
+    # paged_attention_decode_kernel[grid](
+    #         q,
+    #         k_cache,
+    #         v_cache,
+    #         k_scale,
+    #         v_scale,
+    #         page_table,
+    #         seq_lens,
+    #         output,
+    #         NUM_Q_HEADS=num_q_heads,
+    #         NUM_KV_HEADS=num_kv_heads,
+    #         MAX_NUM_PAGES=page_table.shape[1],
+    #         BLOCK_N=page_size,
+    #         HEAD_DIM=head_dim,
+    #         SCALE=1.0 / math.sqrt(head_dim),
+    #         num_warps=4,
+    # )
+    #此乃cuda路径
+    cuda_kernel.paged_attention_decode_cuda(
+        q,
+        k_cache,
+        v_cache,
+        k_scale,
+        v_scale,
+        page_table,
+        seq_lens,
+        output,
+        page_size,
     )
     return output

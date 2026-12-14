@@ -2,6 +2,7 @@ import torch
 import time
 import queue
 import asyncio
+import os
 import re #正则表达式
 import json
 import uuid
@@ -29,7 +30,11 @@ class Rejected(Exception):
 
 @dataclass
 class MiniConfig:
-    model_id: str = "/home/augenster/.cache/huggingface/hub/models--Qwen--Qwen3-4B/snapshots/manual"
+    # 可用 MINIVLLM_MODEL_ID 指向本地快照或 Hugging Face 模型 id
+    model_id: str = os.environ.get(
+        "MINIVLLM_MODEL_ID",
+        "/home/augenster/.cache/huggingface/hub/models--Qwen--Qwen3-4B/snapshots/manual",
+    )
     dtype: object = torch.bfloat16
     kv_dtype: object = torch.int8
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
